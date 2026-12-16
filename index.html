@@ -535,6 +535,9 @@
             padding: 15px;
             width: 95%;
             max-width: 900px;
+            max-height: 96%;
+            overflow-y: auto;
+            box-sizing: border-box;
             top: 50%;
             transform: translateY(-50%);
             background-color: white;
@@ -764,6 +767,13 @@
                 padding: 10px;
             }
 
+            .modal-header {
+                position: static;
+                flex-wrap: wrap;
+                justify-content: flex-end;
+                gap: 5px;
+            }
+
             .modal-nav {
                 font-size: 28px;
                 padding: 10px 8px;
@@ -897,7 +907,7 @@
                 <button class="watermark-link-btn" id="watermarkLinkBtn" onclick="openWatermarkRemover(event)">Remover
                     marca de agua</button>
                 <button class="download-btn" id="downloadBtn" onclick="downloadImage(event)">Descargar</button>
-                <button class="nearby-btn" id="nearbyBtn" onclick="showNearbyPhotos(event)" title="Ver las fotos que el mismo fotógrafo sacó en los segundos vecinos: casi siempre son de la misma persona">Fotos de esta persona</button>
+                <button class="nearby-btn" id="nearbyBtn" onclick="showNearbyPhotos(event)" title="Fotos del mismo fotógrafo a un segundo de esta toma. Puede incluir a otras personas.">Ver ráfaga</button>
                 <button class="share-btn" id="shareBtn" onclick="sharePhoto(event)" title="Copiar el link directo a esta foto">Compartir</button>
                 <span class="close" onclick="closeModal()">&times;</span>
             </div>
@@ -995,6 +1005,8 @@
         }
 
         function updateUrlParams() {
+            // Keep the full shared URL reloadable until the nearby request resolves.
+            if (pendingNearFromUrl) return;
             const urlParams = new URLSearchParams();
 
             // Add current filter values
@@ -1019,7 +1031,7 @@
             }
             if (nearbyAnchorId) {
                 urlParams.set('near', nearbyAnchorId);
-                if (nearbySeconds !== NEARBY_WINDOWS[0]) urlParams.set('seconds', nearbySeconds);
+                urlParams.set('seconds', nearbySeconds);
             }
             // Con el modal abierto la URL apunta a esa foto, así copiar la barra
             // de direcciones (o usar Compartir) comparte la foto y no solo el listado.
@@ -1053,7 +1065,8 @@
             if (params.photo) pendingPhotoFromUrl = params.photo;
             if (params.near) {
                 pendingNearFromUrl = params.near;
-                pendingSeconds = NEARBY_WINDOWS.includes(params.seconds) ? params.seconds : NEARBY_WINDOWS[0];
+                // Older shared links omitted the original 20-second window.
+                pendingSeconds = NEARBY_WINDOWS.includes(params.seconds) ? params.seconds : 20;
             }
             if (params.color) {
                 const colors = parseColorList(params.color);
@@ -2395,6 +2408,18 @@
             const gallery = document.getElementById('gallery');
             gallery.innerHTML = '';
 
+            if (pendingNearFromUrl) {
+                const anchor = images.find(i => i?._id === pendingNearFromUrl);
+                const targetId = pendingPhotoFromUrl;
+                pendingPhotoFromUrl = null;
+                if (anchor?.photographerData?.name && Number.isFinite(Date.parse(anchor.creationDate))) {
+                    showNearbyPhotos(null, pendingSeconds, anchor, targetId);
+                    return;
+                }
+                pendingNearFromUrl = null;
+                showToast('La foto de referencia no está en esta página o el link venció');
+            }
+
             if (images.length === 0) {
                 gallery.innerHTML = '<div class="no-images">No se encontraron imágenes para las fechas seleccionadas</div>';
                 return;
@@ -2422,24 +2447,6 @@
                 } else {
                     resetCustomColorUI();
                 }
-            }
-
-            // ?near=<id>: reconstruir la vista "fotos de esta persona".
-            // Se consume antes de llamar para no reentrar por el displayImages
-            // que hace la propia búsqueda.
-            if (pendingNearFromUrl) {
-                const wantedNear = pendingNearFromUrl;
-                pendingNearFromUrl = null;
-                const targetId = pendingPhotoFromUrl;
-                pendingPhotoFromUrl = null;
-                const anchor = images.find(i => i._id === wantedNear);
-                if (anchor) {
-                    currentModalIndex = images.indexOf(anchor);
-                    showNearbyPhotos(null, pendingSeconds, anchor, targetId);
-                } else {
-                    showToast('La foto de referencia no está en esta página o el link venció');
-                }
-                return;
             }
 
             // ?photo=<id>: abrir esa foto una vez que está en la grilla.
@@ -2533,6 +2540,7 @@
             });
 
             modal.style.display = 'block';
+            modal.querySelector('.modal-content').scrollTop = 0;
         }
 
         function closeModal() {
@@ -2573,15 +2581,8 @@
                 .catch(() => showToast('No se pudo copiar. El link está en la barra de direcciones.'));
         }
 
-        // ---- Fotos de la misma persona (vecindad temporal) ----
-        // Los fotógrafos disparan una ráfaga por cada persona que pasa: las fotos
-        // del mismo fotógrafo en los segundos vecinos son casi siempre de esa
-        // misma persona. Para "todas las fotos de alguien" esto es mucho más
-        // preciso que el color, y sale de metadata: no toca el proxy de píxeles.
-        // ±20s cubre la ráfaga de una persona sin traer al que pasó antes:
-        // en una carrera los corredores se suceden cada ~30s. Se puede ampliar
-        // desde el botón que aparece en el estado.
-        const NEARBY_WINDOWS = [20, 60, 180, 600];
+        // Capture times have second precision. Widen only on explicit request.
+        const NEARBY_WINDOWS = [1, 20, 60, 180, 600];
 
         let nearbySeconds = NEARBY_WINDOWS[0];
         let pendingSeconds = NEARBY_WINDOWS[0];
@@ -2595,9 +2596,10 @@
                 return;
             }
             const myVersion = ++galleryVersion;
+            // The API excludes boundary timestamps. Keep the local window inclusive.
             const date = {
-                from: new Date(center - win * 1000).toISOString(),
-                to: new Date(center + win * 1000).toISOString()
+                from: new Date(center - win * 1000 - 1).toISOString(),
+                to: new Date(center + win * 1000 + 1).toISOString()
             };
 
             closeModal();
@@ -2609,7 +2611,7 @@
             document.querySelector('.color-swatch-all')?.classList.add('active');
 
             const status = document.getElementById('colorSearchStatus');
-            status.textContent = 'Buscando fotos de la misma persona…';
+            status.textContent = 'Buscando fotos de la ráfaga…';
             showLoading(true);
 
             try {
@@ -2654,10 +2656,12 @@
                     return;
                 }
 
+                pendingNearFromUrl = null;
                 currentImages = near;
                 nearbyAnchorId = image._id;
                 nearbySeconds = win;
                 displayImages(near);
+                updatePagination();
                 updateUrlParams();
                 if (targetId) {
                     const target = matches.get(targetId);
@@ -2675,6 +2679,7 @@
                 if (nextWin) {
                     const more = document.createElement('button');
                     more.type = 'button';
+                    more.title = 'Un intervalo mayor puede incluir a otras personas';
                     more.className = 'custom-color-btn';
                     more.textContent = `Ampliar a ±${nextWin >= 60 ? (nextWin / 60) + ' min' : nextWin + 's'}`;
                     more.onclick = () => showNearbyPhotos(null, nextWin, image);
@@ -2685,7 +2690,13 @@
                 console.error('Error buscando fotos cercanas:', error);
                 status.textContent = 'No se pudieron cargar las fotos cercanas: ' + error.message;
             } finally {
-                if (myVersion === galleryVersion) showLoading(false);
+                if (myVersion === galleryVersion) {
+                    showLoading(false);
+                    if (pendingNearFromUrl) {
+                        pendingNearFromUrl = null;
+                        showError(status.textContent);
+                    }
+                }
             }
         }
 
@@ -2782,6 +2793,9 @@
         }
 
         function updatePagination() {
+            for (const id of ['pagination', 'paginationTop']) {
+                document.getElementById(id).style.display = nearbyAnchorId || currentTab === 'favorites' ? 'none' : '';
+            }
             // Actualizar paginado inferior
             document.getElementById('pageInfo').textContent = `Página ${currentPage} de ${totalPages}`;
             document.getElementById('prevBtn').disabled = currentPage <= 1;
@@ -2943,6 +2957,7 @@
 
             // Resolve URL filters before the first render consumes photo links.
             if (currentTab === 'gallery' && (pendingTagFromUrl || params.photographer)) {
+                showLoading(true);
                 await Promise.all([pendingTagFromUrl && tagsReady, params.photographer && photographersReady]);
                 if (version !== galleryVersion) return;
                 if (params.photographer) document.getElementById('photographer').value = params.photographer;
